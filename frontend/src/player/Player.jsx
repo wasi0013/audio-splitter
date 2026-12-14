@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { Engine } from './engine'
 import { SURAHS, matchSurahs, buildChunks, canPickFolders, loadConfig, saveConfig, openLibrary, permissionState, pickFolder, FolderTimeout } from './library'
 import { estimateDuration, estimateDurationUrl } from './mp3Index'
 import { computeEnvelope } from './waveform'
+import { loadLists, saveLists, newList, makeItem, resolveItem, LISTS_KEY } from './playlists'
+import { Tracker, clearStats } from './stats'
+import PlaylistPanel, { AddTo } from './PlaylistPanel'
 import { fmt, fmtDur, Popover, Choice, Dialog, Timeline, Scrubber, useToast } from './ui'
 import * as I from './icons'
 import './player.css'
+
+const StatsPanel = lazy(() => import('./StatsPanel'))
 
 const LS = 'recitation-player:state'
 const loadState = () => { try { return JSON.parse(localStorage.getItem(LS)) || {} } catch { return {} } }
@@ -25,6 +31,11 @@ const chunkAt = (chunks, t) => {
   let i = 0
   while (i + 1 < chunks.length && chunks[i + 1].start <= t + 0.05) i++
   return i
+}
+// index of the part to show: a part or playlist item that stopped exactly on its end still shows itself, not the next one
+const shownChunk = (u, n, chunks, t) => {
+  if (u?.surah === n && u.kind === 'chunk' && u.chunk < chunks.length) return u.chunk
+  return chunkAt(chunks, u?.surah === n && u.kind === 'item' && u.end != null ? Math.min(t, u.end - 0.1) : t)
 }
 const urlName = (u) => decodeURIComponent(u.replace(/\/+$/, '').split('/').pop() || 'markers')
 
@@ -47,7 +58,7 @@ export default function Player({ embedded = null }) {
   const [playing, setPlaying] = useState(false)
   const [busy, setBusy] = useState(false)
   const [durations, setDurations] = useState({})
-  const [loop, setLoop] = useState(saved.loop ?? 'off')        // off | chunk | surah | range
+  const [loop, setLoop] = useState(saved.loop ?? 'off')        // off | chunk | surah | range | list
   const [repeat, setRepeat] = useState(saved.repeat ?? 0)      // 0 = forever, N = play N times then move on
   const [gap, setGap] = useState(saved.gap ?? 0)
   const [speed, setSpeed] = useState(saved.speed ?? 1)
@@ -58,14 +69,22 @@ export default function Player({ embedded = null }) {
   const [urlForm, setUrlForm] = useState({ audio: '', markers: '' })
   const [now, setNow] = useState(Date.now())
   const [rangePick, setRangePick] = useState(null)             // null | 'start' | { from } while choosing a loop range
-  const [dialog, setDialog] = useState(null)                   // null | 'help' | 'library'
+  const [dialog, setDialog] = useState(null)                   // null | 'help' | 'library' | 'stats'
   const [drawer, setDrawer] = useState(false)                  // surah list on small screens
   const [starts, setStarts] = useState(null)                   // opening words per verse, lazy-loaded
+  const [tab, setTab] = useState(saved.list ? 'lists' : 'surahs') // sidebar: surahs | lists
+  const [lists, setLists] = useState(loadLists)
+  const [openList, setOpenList] = useState(saved.list?.pid ?? null) // playlist shown in the sidebar
+  const [active, setActive] = useState(null)                   // { pid, iid, pos? } playlist item being played
+  const [adding, setAdding] = useState(null)                   // item waiting in the "Add to playlist" dialog
   const [toastNode, toast] = useToast()
   const T = useRef(toast)
   T.current = toast
 
-  const unitRef = useRef(null)      // { kind: 'surah'|'chunk'|'range', surah, chunk }
+  const unitRef = useRef(null)      // { kind: 'surah'|'chunk'|'range', surah, chunk } or { kind: 'item', surah, start, end }
+  const activeRef = useRef(null)    // same as `active`, readable before the next render
+  const listsRef = useRef(lists)
+  const listPlays = useRef(0)
   const playsRef = useRef(0)
   const gapTimer = useRef(null)
   const searchRef = useRef(null)
@@ -76,9 +95,8 @@ export default function Player({ embedded = null }) {
   const markersOf = useCallback((n) => lib?.layers[layer]?.markers.get(n), [lib, layer])
   const chunksOf = useCallback((n) => buildChunks(n, markersOf(n), durations[n] ?? null), [markersOf, durations])
   const chunks = useMemo(() => chunksOf(surah), [chunksOf, surah])
-  // a chunk-sized unit owns the display even when playback stopped exactly on its end boundary
   const u0 = unitRef.current
-  const ci = u0?.kind === 'chunk' && u0.surah === surah && u0.chunk < chunks.length ? u0.chunk : chunkAt(chunks, time)
+  const ci = shownChunk(u0, surah, chunks, time)
   const chunk = chunks[ci]
   const duration = durations[surah] ?? null
   const info = SURAHS[surah - 1]
@@ -93,10 +111,83 @@ export default function Player({ embedded = null }) {
     engine.rate = speed
   }, [engine, speed])
 
+  const load = useCallback(async (n, opts) => {
+    setBusy(true); setError(null)
+    try {
+      await engine.load(n, S.current.lib.audio.getBlob, opts)
+      const d = engine.duration(n)
+      if (d) setDurations((x) => (x[n] === d ? x : { ...x, [n]: d }))
+    } catch (e) {
+      setError(`Could not play surah ${n}: ${e.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }, [engine])
+
+  // ---------- playlists ----------
+  const setAct = useCallback((a) => { activeRef.current = a; setActive(a) }, [])
+  const editLists = useCallback((fn) => {
+    listsRef.current = fn(listsRef.current)
+    setLists(listsRef.current)
+    if (!saveLists(listsRef.current)) T.current('Could not save playlists in this browser', 'error')
+  }, [])
+  const editList = (id, fn) => editLists((ls) => ls.map((l) => (l.id === id ? { ...fn(l), updated: Date.now() } : l)))
+  useEffect(() => {   // changed in another tab
+    const on = (e) => { if (e.key === LISTS_KEY) { listsRef.current = loadLists(); setLists(listsRef.current) } }
+    window.addEventListener('storage', on)
+    return () => window.removeEventListener('storage', on)
+  }, [])
+  const leaveList = useCallback(() => {
+    const l = listsRef.current.find((x) => x.id === activeRef.current?.pid)
+    setAct(null)
+    setLoop((k) => (k === 'list' ? 'off' : k))
+    if (l) T.current(`Left playlist “${l.name}”`)
+  }, [setAct])
+
+  // Play one playlist item as its own unit. Returns false if the item or its audio is gone.
+  const playItem = useCallback((pid, iid, { at = null, play = true, restore = false } = {}) => {
+    const st = S.current
+    const it = listsRef.current.find((l) => l.id === pid)?.items.find((x) => x.id === iid)
+    if (!it || !st.lib?.audio.has(it.surah)) return false
+    clearTimeout(gapTimer.current)
+    if (activeRef.current?.pid !== pid) {   // starting a playlist: drop repeat modes that would keep it from moving on
+      listPlays.current = 0
+      setRangePick(null)
+      if (!restore && (st.loop === 'surah' || st.loop === 'range' || (st.loop === 'chunk' && !st.repeat))) setLoop('off')
+      if (st.stopAfter === 'surah') setStopAfter('never')
+    }
+    setAct({ pid, iid })
+    const { start, end } = resolveItem(it, st.lib.layers)
+    const from = at == null ? start : Math.min(Math.max(at, start), end != null ? end - 0.5 : Infinity)
+    playsRef.current = 0
+    unitRef.current = { kind: 'item', surah: it.surah, start, end }
+    setSurah(it.surah)
+    const eu = engine.unit
+    if (eu?.surah === it.surah && Math.abs(eu.start - start) < 0.01 && eu.end === (end ?? (eu.fallback ? null : engine.duration(it.surah))) && engine.seek(from)) {
+      if (play) engine.play()
+      return true
+    }
+    load(it.surah, { start, end, at: from, play })
+    return true
+  }, [engine, load, setAct])
+
+  // next / previous playable item; `wrap` continues at the other end
+  const stepItem = useCallback((dir, wrap = false) => {
+    const a = activeRef.current, st = S.current
+    const items = listsRef.current.find((l) => l.id === a?.pid)?.items
+    if (!items?.length) return false
+    let i = items.findIndex((x) => x.id === a.iid)
+    if (i < 0) i = (a.pos ?? 0) - (dir > 0 ? 1 : 0)   // the playing item was removed: go on from where it was
+    for (let k = i + dir; k >= 0 && k < items.length; k += dir) if (st.lib?.audio.has(items[k].surah)) return playItem(a.pid, items[k].id)
+    const first = wrap && items.find((x) => st.lib?.audio.has(x.surah))
+    return first ? playItem(a.pid, first.id) : false
+  }, [playItem])
+
   const go = useCallback(async (n, { at = 0, play = true, keepPlays = false, ...over } = {}) => {
     const st = { ...S.current, ...over }
     if (!st.lib?.audio.has(n)) return
     clearTimeout(gapTimer.current)
+    if (activeRef.current) leaveList()
     const ch = st.chunksOf(n)
     const i = chunkAt(ch, at)
     let kind = 'surah', start = 0, end = null
@@ -118,17 +209,8 @@ export default function Player({ embedded = null }) {
       if (play) engine.play()
       return
     }
-    setBusy(true); setError(null)
-    try {
-      await engine.load(n, st.lib.audio.getBlob, { start, end, at, play })
-      const d = engine.duration(n)
-      if (d) setDurations((x) => (x[n] === d ? x : { ...x, [n]: d }))
-    } catch (e) {
-      setError(`Could not play surah ${n}: ${e.message}`)
-    } finally {
-      setBusy(false)
-    }
-  }, [engine])
+    await load(n, { start, end, at, play })
+  }, [engine, load, leaveList])
 
   const nextAvailable = (n, dir) => {
     for (let k = n + dir; k >= 1 && k <= 114; k += dir) if (S.current.lib?.audio.has(k)) return k
@@ -137,7 +219,8 @@ export default function Player({ embedded = null }) {
 
   const actions = {
     toggle: () => {
-      if (!engine.hasUnit) return go(S.current.surah, { at: S.current.time })
+      const l = activeRef.current
+      if (!engine.hasUnit) return l ? playItem(l.pid, l.iid, { at: S.current.time }) : go(S.current.surah, { at: S.current.time })
       engine.playing ? engine.pause() : engine.play()
     },
     seekBy: (d) => {
@@ -149,6 +232,7 @@ export default function Player({ embedded = null }) {
     seekTo: (t) => { if (!engine.seek(t)) go(S.current.surah, { at: t, play: engine.playing || !engine.hasUnit }) },
     chunk: (n, i) => go(n, { at: S.current.chunksOf(n)[i]?.start ?? 0 }),
     nextChunk: () => {
+      if (activeRef.current) { if (!stepItem(1)) T.current('End of the playlist'); return }
       const { surah: n, chunks: ch } = S.current
       const i = chunkAt(ch, engine.time)
       if (i + 1 < ch.length) return go(n, { at: ch[i + 1].start })
@@ -156,6 +240,8 @@ export default function Player({ embedded = null }) {
       if (k) go(k, { at: 0 })
     },
     prevChunk: () => {
+      const l = activeRef.current
+      if (l) { if (engine.time - (unitRef.current?.start ?? 0) > 3 || !stepItem(-1)) A.current.seekTo(unitRef.current.start); return }
       const { surah: n, chunks: ch } = S.current
       const i = chunkAt(ch, engine.time)
       if (engine.time - ch[i].start > 3 || (i === 0 && !nextAvailable(n, -1))) return go(n, { at: ch[i].start })
@@ -182,8 +268,9 @@ export default function Player({ embedded = null }) {
     loopChunk: () => {
       const on = S.current.loop !== 'chunk'
       C.current.changeLoop(on ? 'chunk' : 'off')
-      T.current(on ? `Repeating this ${S.current.UN[0].toLowerCase()}` : 'Repeat off')
+      T.current(on ? `Repeating this ${activeRef.current ? 'item' : S.current.UN[0].toLowerCase()}` : 'Repeat off')
     },
+    addCurrent: () => setAdding(S.current.currentItem()),
     prevSurah: () => {
       const { surah: n } = S.current
       if (engine.time > 5) return go(n)
@@ -203,6 +290,21 @@ export default function Player({ embedded = null }) {
         const st = S.current, u = unitRef.current
         if (!u) return
         playsRef.current += 1
+        if (u.kind === 'item') {
+          const again = st.loop === 'chunk' && playsRef.current < (st.repeat || Infinity)
+          if (!again && st.stopAfter === 'chunk') { setStopAfter('never'); playsRef.current = 0; return }
+          const next = () => {
+            if (again) return engine.replay()
+            playsRef.current = 0
+            if (!activeRef.current || stepItem(1)) return
+            listPlays.current += 1   // reached the end of the playlist
+            if (S.current.loop === 'list' && listPlays.current < (S.current.repeat || Infinity)) stepItem(1, true)
+            else listPlays.current = 0
+          }
+          if (st.gap && (st.loop === 'chunk' || st.loop === 'list')) gapTimer.current = setTimeout(next, st.gap * 1000)
+          else next()
+          return
+        }
         const loops = u.kind === 'range' || (u.kind === st.loop)
         const target = st.repeat || Infinity
         if (loops && playsRef.current < target) {
@@ -223,7 +325,23 @@ export default function Player({ embedded = null }) {
       }),
     ]
     return () => offs.forEach((f) => f())
-  }, [engine, go])
+  }, [engine, go, stepItem])
+
+  // listening stats: every play-head update is a sample; see stats.js for what counts
+  const tracker = useMemo(() => new Tracker(), [])
+  const flushStats = useCallback(() => tracker.flush(), [tracker])
+  useEffect(() => {
+    const sample = () => {
+      const u = engine.unit
+      if (u) tracker.sample({ unit: u, t: engine.time, playing: engine.playing, rate: engine.audio.playbackRate, chunks: S.current.chunksOf(u.surah) })
+    }
+    const hidden = () => { if (document.hidden) flushStats() }
+    const offs = [engine.on('time', sample), engine.on('unit', sample), engine.on('state', () => { sample(); if (!engine.playing) flushStats() })]
+    const id = setInterval(flushStats, 10000)
+    window.addEventListener('pagehide', flushStats)
+    document.addEventListener('visibilitychange', hidden)
+    return () => { offs.forEach((f) => f()); clearInterval(id); window.removeEventListener('pagehide', flushStats); document.removeEventListener('visibilitychange', hidden); flushStats() }
+  }, [engine, tracker, flushStats])
 
   useEffect(() => () => { engine.pause() }, [engine])
 
@@ -242,10 +360,11 @@ export default function Player({ embedded = null }) {
     }).then((r) => { if (r && !stale()) setWave({ surah: n, env: r.env, upTo: f.index.duration }) })
       .catch(() => {})
   }), [engine])
-  useEffect(() => { playsRef.current = 0 }, [repeat])
+  useEffect(() => { playsRef.current = 0; listPlays.current = 0 }, [repeat])
 
   // changing loop mode / stop-after / range rebuilds the unit around the current position
   const rebuild = (over, at) => {
+    if (activeRef.current) return   // a playlist item is its own unit whatever the mode
     if (engine.hasUnit) go(S.current.surah, { at: at ?? engine.time, play: engine.playing, ...over })
   }
   const changeLoop = (k, at) => {
@@ -328,6 +447,11 @@ export default function Player({ embedded = null }) {
   useEffect(() => {
     if (!lib || restored.current) return
     restored.current = true
+    if (saved.list && playItem(saved.list.pid, saved.list.iid, { at: saved.time, play: false, restore: true })) {
+      if (saved.time > 5) T.current('Resume your playlist — press Space')
+      return
+    }
+    if (loop === 'list') setLoop('off')
     const n = lib.audio.has(saved.surah) ? saved.surah : SURAHS.find((s) => lib.audio.has(s.n))?.n
     if (n) go(n, { at: n === saved.surah ? saved.time || 0 : 0, play: false })
     if (n && n === saved.surah && saved.time > 5) T.current(`Resume ${SURAHS[n - 1].tr} at ${fmt(saved.time)} — press Space`)
@@ -362,7 +486,7 @@ export default function Player({ embedded = null }) {
   useEffect(() => {
     const id = setInterval(() => {
       const st = S.current
-      saveState({ surah: st.surah, time: engine.hasUnit ? engine.time : st.time, layer, loop, repeat, gap, speed })
+      saveState({ surah: st.surah, time: engine.hasUnit ? engine.time : st.time, layer, loop, repeat, gap, speed, list: activeRef.current && { pid: activeRef.current.pid, iid: activeRef.current.iid } })
     }, 2000)
     return () => clearInterval(id)
   }, [engine, layer, loop, repeat, gap, speed])
@@ -379,12 +503,13 @@ export default function Player({ embedded = null }) {
   const label = chunk?.label || (chunks.length > 1 ? `${UN[0]} ${ci + 1}` : info.tr)
   useEffect(() => {
     if (!('mediaSession' in navigator)) return
+    const l = active && lists.find((x) => x.id === active.pid), k = l ? l.items.findIndex((x) => x.id === active.iid) : -1
     navigator.mediaSession.metadata = new window.MediaMetadata({
-      title: `${info.tr} · ${label}`,
-      artist: chunks.length > 1 ? `${UN[0]} ${ci + 1} of ${chunks.length}` : `Surah ${surah}`,
+      title: `${info.tr} · ${k >= 0 ? l.items[k].label : label}`,
+      artist: k >= 0 ? `${l.name} · ${k + 1} of ${l.items.length}` : chunks.length > 1 ? `${UN[0]} ${ci + 1} of ${chunks.length}` : `Surah ${surah}`,
       album: lib?.layers[layer]?.name || 'Recitation',
     })
-  }, [surah, ci, label, chunks.length, info.tr, lib, layer, UN])
+  }, [surah, ci, label, chunks.length, info.tr, lib, layer, UN, active, lists])
   useEffect(() => {
     if (!('mediaSession' in navigator)) return
     const set = (a, fn) => { try { navigator.mediaSession.setActionHandler(a, fn) } catch { /* unsupported */ } }
@@ -420,7 +545,9 @@ export default function Player({ embedded = null }) {
         ']': a.nextSurah,
         l: a.loopChunk,
         L: a.loopChunk,
-        '/': () => searchRef.current?.focus(),
+        '/': () => { flushSync(() => setTab('surahs')); searchRef.current?.focus() },   // the box must exist before the next key
+        p: a.addCurrent,
+        t: () => setDialog('stats'),
         '-': () => stepSpeed(-1),
         '=': () => stepSpeed(1),
         '+': () => stepSpeed(1),
@@ -443,7 +570,7 @@ export default function Player({ embedded = null }) {
   }
   const sideRef = useRef(null)
   useEffect(() => { reveal(listRef.current, listRef.current?.querySelector('.pl-chunk.current')) }, [ci, surah])
-  useEffect(() => { reveal(sideRef.current, sideRef.current?.querySelector('.pl-surah.current')) }, [surah, status])
+  useEffect(() => { reveal(sideRef.current, sideRef.current?.querySelector('.pl-surah.current')) }, [surah, status, tab])
 
   // ---------- search ----------
   const results = useMemo(() => matchSurahs(query), [query])
@@ -459,14 +586,18 @@ export default function Player({ embedded = null }) {
     if (!rt?.onMessage) return
     const snapshot = () => {
       const st = S.current, ch = st.chunks, t = engine.hasUnit ? engine.time : st.time
-      const u = unitRef.current
-      const i = u?.kind === 'chunk' && u.surah === st.surah && u.chunk < ch.length ? u.chunk : chunkAt(ch, t)
+      const i = shownChunk(unitRef.current, st.surah, ch, t)
       const total = durationsRef.current[st.surah] ?? null
       const c = ch[i]
+      const u = unitRef.current, l = u?.kind === 'item' && listsRef.current.find((x) => x.id === activeRef.current?.pid)
+      const k = l ? l.items.findIndex((x) => x.id === activeRef.current.iid) : -1
+      // during a playlist the "part" a remote sees is the playlist item
+      const asItem = k >= 0 ? { chunk: k, chunks: l.items.length, label: l.items[k].label, start: u.start, end: u.end ?? total, unit: 'Item' } : null
       return {
         ready: !!st.lib, surah: st.surah, tr: SURAHS[st.surah - 1].tr, ar: SURAHS[st.surah - 1].ar,
         chunk: i, chunks: ch.length, label: c?.label || null, start: c?.start ?? 0, end: c?.end ?? total,
         time: t, total, playing: engine.playing, loop: st.loop, unit: st.UN[0],
+        list: l ? l.name : null, ...asItem,
       }
     }
     const onMsg = (msg, _sender, reply) => {
@@ -503,7 +634,7 @@ export default function Player({ embedded = null }) {
     A.current.chunk(surah, i)
   }
   const loopThis = (i) => {
-    if (loop === 'chunk' && i === ci) { changeLoop('off'); toast('Repeat off'); return }
+    if (loop === 'chunk' && !activeRef.current && i === ci) { changeLoop('off'); toast('Repeat off'); return }
     setLoop('chunk'); go(surah, { at: chunks[i].start, loop: 'chunk' })
     toast(`Repeating ${rowLabel(chunks[i], i)}`)
   }
@@ -512,6 +643,30 @@ export default function Player({ embedded = null }) {
     if (stopAfter !== 'never') setStopAfter('never')
     go(surah, { at: Math.max(0, chunks[i].start - 3), loop: 'off', stopAfter: 'never' })
     toast(`Playing 3 s before ${rowLabel(chunks[i], i)}`)
+  }
+  // what "add to playlist" means right now: the repeated range if there is one, else the part being played
+  const rangeOn = loop === 'range' && range && u0?.kind === 'range' && u0.surah === surah && range.to < chunks.length   // a range left over from another surah doesn't count
+  S.current.currentItem = () => (rangeOn ? makeItem(surah, chunks, range.from, range.to, lib?.layers[layer]?.name) : makeItem(surah, chunks, ci, ci, lib?.layers[layer]?.name))
+  const addRows = (from, to) => setAdding(makeItem(surah, chunks, from, to, lib?.layers[layer]?.name))
+  const removeItem = (pid, iid) => {
+    const pos = listsRef.current.find((l) => l.id === pid)?.items.findIndex((x) => x.id === iid)
+    if (activeRef.current?.iid === iid) setAct({ ...activeRef.current, pos })
+    editList(pid, (l) => ({ ...l, items: l.items.filter((x) => x.id !== iid) }))
+  }
+  const deleteList = (id) => {
+    if (activeRef.current?.pid === id) leaveList()
+    editLists((ls) => ls.filter((l) => l.id !== id))
+    toast('Playlist deleted')
+  }
+  // the first item has no audio here: start from the first one that does
+  const stepFrom = (pid) => {
+    const it = listsRef.current.find((l) => l.id === pid)?.items.find((x) => lib?.audio.has(x.surah))
+    return it ? playItem(pid, it.id) : false
+  }
+  const createList = (name, items) => { const l = newList(name, items); editLists((ls) => [...ls, l]); return l.id }
+  const playPart = (p) => {   // from the stats dialog: by verses if the markers still have that part, else by time
+    const hit = p.l && chunksOf(p.s).find((c) => c.label === p.l)
+    go(p.s, { at: hit ? hit.start : p.at }); setDialog(null)
   }
   const libName = cfg?.audio ? (cfg.audio.kind === 'dir' ? cfg.audio.handle.name : urlName(cfg.audio.base)) : null
 
@@ -567,17 +722,32 @@ export default function Player({ embedded = null }) {
   const maxLen = Math.max(...chunks.map((c) => ((c.end ?? total) || 0) - c.start), 1)
   const layerName = lib?.layers[layer]?.name
   const multi = chunks.length > 1
+  const actList = active && lists.find((l) => l.id === active.pid)
+  const actPos = actList ? actList.items.findIndex((x) => x.id === active.iid) : -1
+  const item = active && u0?.kind === 'item' ? u0 : null      // playlist mode: the bar shows the whole item
+  const barStart = item ? item.start : chunk?.start ?? 0
+  const barLen = item ? ((item.end ?? total) != null ? (item.end ?? total) - item.start : null) : chunkLen
+  const barPos = item ? Math.max(0, time - item.start) : chunkPos
+  const unitWord = item ? 'item' : UN[0].toLowerCase()
   const unitLine = multi ? `${UN[0]} ${ci + 1} of ${chunks.length}` : 'Whole surah'
   const openWords = opening(chunk)
-  const repeatText = loop === 'off' ? 'Repeat' : `${loop === 'chunk' ? UN[0] : loop === 'surah' ? 'Surah' : 'Range'}${repeat ? ` ×${repeat}` : ''}`
-  const sleepText = sleepAt ? fmt((sleepAt - now) / 1000) : stopAfter === 'chunk' ? `End of ${UN[0].toLowerCase()}` : stopAfter === 'surah' ? 'End of surah' : 'Sleep'
+  const repeatText = loop === 'off' ? 'Repeat' : `${loop === 'chunk' ? (item ? 'Item' : UN[0]) : loop === 'surah' ? 'Surah' : loop === 'list' ? 'Playlist' : 'Range'}${repeat ? ` ×${repeat}` : ''}`
+  const sleepText = sleepAt ? fmt((sleepAt - now) / 1000) : stopAfter === 'chunk' ? `End of ${unitWord}` : stopAfter === 'surah' ? 'End of surah' : 'Sleep'
 
   return (
     <div className="pl-shell pl-app">
-      <Header embedded={embedded} libName={libName} layerName={layerName} onMenu={() => setDrawer(true)} onHelp={() => setDialog('help')} onLibrary={() => setDialog('library')} />
+      <Header embedded={embedded} libName={libName} layerName={layerName} onMenu={() => setDrawer(true)} onHelp={() => setDialog('help')} onLibrary={() => setDialog('library')} onStats={() => setDialog('stats')} />
       <div className="pl-layout">
         {drawer && <div className="pl-backdrop" onClick={() => setDrawer(false)} />}
-        <aside className={`pl-side${drawer ? ' open' : ''}`} aria-label="Surahs">
+        <aside className={`pl-side${drawer ? ' open' : ''}`} aria-label="Surahs and playlists">
+          <div className="pl-tabs" role="tablist">
+            {[['surahs', 'Surahs'], ['lists', 'Playlists']].map(([k, t]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t}</button>)}
+          </div>
+          {tab === 'lists' ? (
+            <PlaylistPanel lists={lists} openId={openList} setOpenId={setOpenList} active={active} playing={playing} lib={lib} durations={durations}
+              onCreate={(name) => createList(name)} onEdit={editList} onDelete={deleteList} onRemoveItem={removeItem}
+              onPlay={(pid, iid) => { if (playItem(pid, iid)) setDrawer(false); else if (!stepFrom(pid)) toast('None of its audio files are in your library', 'error') }} />
+          ) : <>
           <div className="pl-searchbox">
             <I.Search size={16} />
             <input
@@ -609,6 +779,7 @@ export default function Player({ embedded = null }) {
             })}
             {!results.length && <p className="pl-muted pl-empty">No surah matches “{query}”.</p>}
           </div>
+          </>}
         </aside>
 
         <main className="pl-main">
@@ -653,6 +824,11 @@ export default function Player({ embedded = null }) {
                   <I.Repeat size={16} /> Repeat a range
                 </button>
               )}
+              {!rangePick && (
+                <button className="pl-btn pl-small-btn" title="Add to a playlist" onClick={() => (rangeOn ? addRows(range.from, range.to) : addRows(0, chunks.length - 1))}>
+                  <I.Plus size={16} /> {rangeOn ? 'Add range' : 'Add surah'}
+                </button>
+              )}
             </div>
             {rangePick && (
               <div className="pl-hint" role="status">
@@ -687,8 +863,11 @@ export default function Player({ embedded = null }) {
                           <I.Join size={17} />
                         </button>
                       )}
-                      <button className={`pl-iconbtn sm${loop === 'chunk' && i === ci ? ' on' : ''}`} title={`Repeat ${lab}`} aria-label={`Repeat ${lab}`} aria-pressed={loop === 'chunk' && i === ci} onClick={() => loopThis(i)}>
+                      <button className={`pl-iconbtn sm${loop === 'chunk' && !item && i === ci ? ' on' : ''}`} title={`Repeat ${lab}`} aria-label={`Repeat ${lab}`} aria-pressed={loop === 'chunk' && !item && i === ci} onClick={() => loopThis(i)}>
                         <I.Repeat1 size={17} />
+                      </button>
+                      <button className="pl-iconbtn sm" title="Add to playlist" aria-label={`Add ${lab} to a playlist`} onClick={() => addRows(i, i)}>
+                        <I.Plus size={17} />
                       </button>
                     </div>
                     {i === ci && chunkLen ? <div className="pl-row-progress" style={{ width: `${Math.min(100, (chunkPos / chunkLen) * 100)}%` }} /> : null}
@@ -701,31 +880,31 @@ export default function Player({ embedded = null }) {
       </div>
 
       <footer className="pl-bar" aria-label="Player">
-        <Scrubber start={chunk?.start ?? 0} len={chunkLen} pos={chunkPos} label={`Position in ${multi ? UN[0].toLowerCase() : 'surah'}`} onSeek={(t) => A.current.seekTo(t)} />
+        <Scrubber start={barStart} len={barLen} pos={barPos} label={`Position in ${item || multi ? unitWord : 'surah'}`} onSeek={(t) => A.current.seekTo(t)} />
         <div className="pl-bar-inner">
           <div className="pl-np">
             <div className="pl-np-title">{info.tr}<span className="pl-np-ar" lang="ar">{info.ar}</span></div>
-            <div className="pl-np-sub">{multi ? `${unitLine} · ` : ''}{chunk?.label || 'Whole surah'}{chunkLen != null && <span className="pl-np-clock"> · {fmt(chunkPos)} / {fmt(chunkLen)}</span>}</div>
+            <div className="pl-np-sub">{item ? `${actList?.name ?? 'Playlist'}${actPos >= 0 ? ` · ${actPos + 1} of ${actList.items.length} · ${actList.items[actPos].label}` : ''}` : `${multi ? `${unitLine} · ` : ''}${chunk?.label || 'Whole surah'}`}{barLen != null && <span className="pl-np-clock"> · {fmt(barPos)} / {fmt(barLen)}</span>}</div>
           </div>
           <div className="pl-transport">
             <button className="pl-iconbtn pl-wide-only" aria-label="Previous surah" title="Previous surah  [" onClick={() => A.current.prevSurah()}><I.SkipBack size={18} /></button>
-            <button className="pl-iconbtn" aria-label={`Previous ${UN[0].toLowerCase()}`} title={`Previous ${UN[0].toLowerCase()}  ↑`} onClick={() => A.current.prevChunk()}><I.PrevUnit /></button>
+            <button className="pl-iconbtn" aria-label={`Previous ${unitWord}`} title={`Previous ${unitWord}  ↑`} onClick={() => A.current.prevChunk()}><I.PrevUnit /></button>
             <button className="pl-iconbtn pl-wide-only" aria-label="Back 5 seconds" title="Back 5 s  ←  (Shift: 30 s)" onClick={() => A.current.seekBy(-5)}><I.Back5 /></button>
             <button className={`pl-play${busy ? ' busy' : ''}`} aria-label={playing ? 'Pause' : 'Play'} title="Play / pause  Space" onClick={() => A.current.toggle()}>
               {playing ? <I.Pause size={22} /> : <I.Play size={22} />}
             </button>
             <button className="pl-iconbtn pl-wide-only" aria-label="Forward 5 seconds" title="Forward 5 s  →  (Shift: 30 s)" onClick={() => A.current.seekBy(5)}><I.Fwd5 /></button>
-            <button className="pl-iconbtn" aria-label={`Next ${UN[0].toLowerCase()}`} title={`Next ${UN[0].toLowerCase()}  ↓`} onClick={() => A.current.nextChunk()}><I.NextUnit /></button>
+            <button className="pl-iconbtn" aria-label={`Next ${unitWord}`} title={`Next ${unitWord}  ↓`} onClick={() => A.current.nextChunk()}><I.NextUnit /></button>
             <button className="pl-iconbtn pl-wide-only" aria-label="Next surah" title="Next surah  ]" onClick={() => A.current.nextSurah()}><I.SkipFwd size={18} /></button>
           </div>
-          <div className="pl-np-time pl-tabular">{fmt(chunkPos)}<span> / {fmt(chunkLen)}</span></div>
+          <div className="pl-np-time pl-tabular">{fmt(barPos)}<span> / {fmt(barLen)}</span></div>
           <div className="pl-opts">
             <Popover label="Repeat" icon={loop === 'chunk' ? <I.Repeat1 size={18} /> : <I.Repeat size={18} />} text={repeatText} active={loop !== 'off'} className="pl-pop-repeat">
               <Choice title="Repeat" value={loop} onChange={(k) => changeLoop(k)}
-                options={[['off', 'Off'], ['chunk', `This ${UN[0].toLowerCase()}`], ['surah', 'This surah'], ...(multi ? [['range', 'Range']] : [])]} />
+                options={item ? [['off', 'Off'], ['chunk', 'This item'], ['list', 'This playlist']] : [['off', 'Off'], ['chunk', `This ${UN[0].toLowerCase()}`], ['surah', 'This surah'], ...(multi ? [['range', 'Range']] : [])]} />
               {loop !== 'off' && <Choice title="How many times" value={repeat} onChange={setRepeat} options={REPEATS.map((r) => [r, r ? `×${r}` : '∞'])} />}
               {loop !== 'off' && <Choice title="Pause between" value={gap} onChange={setGap} options={GAPS.map((g) => [g, g ? `${g} s` : 'None'])} />}
-              {loop !== 'off' && repeat > 0 && <p className="pl-panel-note">After ×{repeat}, it moves on to the next {loop === 'surah' ? 'surah' : loop === 'range' ? 'item — the range stops' : UN[0].toLowerCase()}.</p>}
+              {loop !== 'off' && repeat > 0 && <p className="pl-panel-note">{loop === 'list' ? `The playlist stops after ×${repeat}.` : <>After ×{repeat}, it moves on to the next {loop === 'surah' ? 'surah' : loop === 'range' ? 'item — the range stops' : unitWord}.</>}</p>}
               {loop === 'range' && range && multi && (
                 <div className="pl-range">
                   <select aria-label="Range start" value={range.from} onChange={(e) => { const f = +e.target.value; changeRange({ from: f, to: Math.max(f, range.to) }) }}>
@@ -746,10 +925,10 @@ export default function Player({ embedded = null }) {
                 <Choice title="Stop playing" value={sleepAt ? 'timer' : stopAfter}
                   onChange={(v) => {
                     if (typeof v === 'number') { setSleepAt(Date.now() + v * 60000); if (stopAfter !== 'never') changeStop('never'); toast(`Stopping in ${v} min`) }
-                    else { setSleepAt(null); changeStop(v); if (v !== 'never') toast(v === 'chunk' ? `Stopping at the end of this ${UN[0].toLowerCase()}` : 'Stopping at the end of this surah') }
+                    else { setSleepAt(null); changeStop(v); if (v !== 'never') toast(v === 'chunk' ? `Stopping at the end of this ${unitWord}` : 'Stopping at the end of this surah') }
                     close()
                   }}
-                  options={[['never', 'Off'], ['chunk', `End of this ${UN[0].toLowerCase()}`], ['surah', 'End of this surah'], ...SLEEP.map((m) => [m, `${m} min`])]} />
+                  options={[['never', 'Off'], ['chunk', `End of this ${unitWord}`], ...(item ? [] : [['surah', 'End of this surah']]), ...SLEEP.map((m) => [m, `${m} min`])]} />
               )}
             </Popover>
           </div>
@@ -762,7 +941,7 @@ export default function Player({ embedded = null }) {
             ['Space', 'Play / pause'], ['← →', 'Back / forward 5 s'], ['Shift ← →', 'Back / forward 30 s'],
             ['↑ ↓', `Previous / next ${UN[0].toLowerCase()}`], ['[ ]', 'Previous / next surah'], ['L', `Repeat this ${UN[0].toLowerCase()} on / off`],
             ['Shift-click', 'Repeat a range of rows'], ['- =', 'Slower / faster'], ['/', 'Search surahs or verses (2:255)'], ['S', 'Show surah list (small screens)'],
-            ['?', 'This help'], ['Media keys', `Play / pause, previous / next ${UN[0].toLowerCase()}`],
+            ['P', `Add this ${UN[0].toLowerCase()} to a playlist`], ['T', 'Listening stats'], ['?', 'This help'], ['Media keys', `Play / pause, previous / next ${UN[0].toLowerCase()}`],
           ].map(([k, t]) => (
             <div key={k} className="pl-keyrow"><span>{(/^[A-Z][a-z]+[- ][a-z]+$/.test(k) ? [k] : k.split(' ')).map((x, j) => <kbd key={j}>{x}</kbd>)}</span><span>{t}</span></div>
           ))}
@@ -789,12 +968,27 @@ export default function Player({ embedded = null }) {
         </div>
       </Dialog>
 
+      <Dialog open={dialog === 'stats'} onClose={() => setDialog(null)} title="Listening stats">
+        <Suspense fallback={<div className="pl-spinner" aria-label="Loading" />}>
+          <StatsPanel flush={flushStats} onPlay={playPart} canPlay={(n) => !!lib?.audio.has(n)} onClear={() => { tracker.reset(); clearStats() }} />
+        </Suspense>
+      </Dialog>
+
+      <Dialog open={!!adding} onClose={() => setAdding(null)} title="Add to playlist">
+        {adding && <>
+          <p><strong>{SURAHS[adding.surah - 1].tr}</strong> <span className="pl-muted">{adding.label}</span></p>
+          <AddTo lists={lists}
+            onAdd={(id) => { editList(id, (l) => ({ ...l, items: [...l.items, adding] })); setAdding(null); toast(`Added to “${lists.find((l) => l.id === id).name}”`) }}
+            onCreate={(name) => { setOpenList(createList(name, [adding])); setAdding(null); toast(`Created “${name.trim()}”`) }} />
+        </>}
+      </Dialog>
+
       {toastNode}
     </div>
   )
 }
 
-function Header({ embedded, libName, layerName, onMenu, onHelp, onLibrary }) {
+function Header({ embedded, libName, layerName, onMenu, onHelp, onLibrary, onStats }) {
   return (
     <header className="pl-header">
       {onMenu && <button className="pl-iconbtn pl-menu" aria-label="Surah list" onClick={onMenu}><I.List /></button>}
@@ -806,6 +1000,7 @@ function Header({ embedded, libName, layerName, onMenu, onHelp, onLibrary }) {
         </div>
       </div>
       <div className="pl-header-actions">
+        {onStats && <button className="pl-iconbtn" aria-label="Listening stats" title="Listening stats  T" onClick={onStats}><I.Stats /></button>}
         {onHelp && <button className="pl-iconbtn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts  ?" onClick={onHelp}><I.Keyboard /></button>}
         {onLibrary && <button className="pl-iconbtn" aria-label="Library settings" title="Library" onClick={onLibrary}><I.Settings /></button>}
         {!embedded && <a href="/" className="pl-link">Splitter</a>}

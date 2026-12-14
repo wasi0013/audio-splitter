@@ -29,6 +29,12 @@ export const Folder = (p) => <S {...p}><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0
 export const X = (p) => <S {...p}><path d="M18 6 6 18M6 6l12 12" /></S>
 export const List = (p) => <S {...p}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></S>
 export const Join = (p) => <S {...p}><path d="M12 3v18" strokeDasharray="2 3" /><path d="M3 12h6" /><path d="m6 9 3 3-3 3" /><path d="M15 12h6" /></S>
+export const Stats = (p) => <S {...p}><path d="M5 20v-7M12 20V4M19 20v-11" /></S>
+export const Plus = (p) => <S {...p}><path d="M12 5v14M5 12h14" /></S>
+export const Back = (p) => <S {...p}><path d="m15 6-6 6 6 6" /></S>
+export const Up = (p) => <S {...p}><path d="m6 15 6-6 6 6" /></S>
+export const Down = (p) => <S {...p}><path d="m6 9 6 6 6-6" /></S>
+export const Trash = (p) => <S {...p}><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" /></S>
 export const Bars = ({ playing, ...p }) => (
   <S fill {...p} className={`pl-eq${playing ? ' on' : ''}`}><rect x="4" y="10" width="3.2" height="10" rx="1" /><rect x="10.4" y="5" width="3.2" height="15" rx="1" /><rect x="16.8" y="12" width="3.2" height="8" rx="1" /></S>
 )
