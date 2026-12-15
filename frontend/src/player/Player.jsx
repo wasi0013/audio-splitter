@@ -7,6 +7,9 @@ import { computeEnvelope } from './waveform'
 import { loadLists, saveLists, newList, makeItem, resolveItem, LISTS_KEY } from './playlists'
 import { Tracker, clearStats } from './stats'
 import PlaylistPanel, { AddTo } from './PlaylistPanel'
+import LoopStrip from './LoopStrip'
+import { normAB, snapQuiet, shiftAB, abItem, fmtT } from './abloop'
+import { BUCKETS_PER_SEC } from './waveform'
 import { fmt, fmtDur, Popover, Choice, Dialog, Timeline, Scrubber, useToast } from './ui'
 import * as I from './icons'
 import './player.css'
@@ -58,7 +61,8 @@ export default function Player({ embedded = null }) {
   const [playing, setPlaying] = useState(false)
   const [busy, setBusy] = useState(false)
   const [durations, setDurations] = useState({})
-  const [loop, setLoop] = useState(saved.loop ?? 'off')        // off | chunk | surah | range | list
+  const [loop, setLoop] = useState(saved.loop === 'ab' && saved.ab?.b == null ? 'off' : saved.loop ?? 'off') // off | chunk | surah | range | list | ab
+  const [ab, setAb] = useState(saved.ab?.b != null ? saved.ab : null) // A–B loop { surah, a, b } (b null while only A is set); kept when the loop is paused
   const [repeat, setRepeat] = useState(saved.repeat ?? 0)      // 0 = forever, N = play N times then move on
   const [gap, setGap] = useState(saved.gap ?? 0)
   const [speed, setSpeed] = useState(saved.speed ?? 1)
@@ -104,7 +108,7 @@ export default function Player({ embedded = null }) {
 
   // latest values for event handlers
   const S = useRef({})
-  S.current = { surah, chunks, chunksOf, loop, repeat, gap, stopAfter, range, lib, time, UN }
+  S.current = { surah, chunks, chunksOf, loop, repeat, gap, stopAfter, range, lib, time, UN, ab }
 
   // ---------- engine wiring ----------
   useEffect(() => {
@@ -153,7 +157,7 @@ export default function Player({ embedded = null }) {
     if (activeRef.current?.pid !== pid) {   // starting a playlist: drop repeat modes that would keep it from moving on
       listPlays.current = 0
       setRangePick(null)
-      if (!restore && (st.loop === 'surah' || st.loop === 'range' || (st.loop === 'chunk' && !st.repeat))) setLoop('off')
+      if (!restore && (st.loop === 'surah' || st.loop === 'range' || st.loop === 'ab' || (st.loop === 'chunk' && !st.repeat))) setLoop('off')
       if (st.stopAfter === 'surah') setStopAfter('never')
     }
     setAct({ pid, iid })
@@ -191,7 +195,15 @@ export default function Player({ embedded = null }) {
     const ch = st.chunksOf(n)
     const i = chunkAt(ch, at)
     let kind = 'surah', start = 0, end = null
-    if (st.loop === 'range' && st.range && n === S.current.surah) {
+    if (st.loop === 'ab') {   // inside the A–B stretch → play just that; anywhere else ends the loop (A and B are kept)
+      const r = st.ab
+      if (r?.b != null && r.surah === n && at >= r.a - 0.05 && at <= r.b + 0.05) {
+        kind = 'ab'; start = r.a; end = r.b
+        if (at > r.b - 0.3) at = r.a   // stopped at B (after ×N): start the next round from A
+      }
+      else { st.loop = 'off'; setLoop('off'); T.current('A–B loop off') }
+    }
+    if (kind === 'ab') { /* set above */ } else if (st.loop === 'range' && st.range && n === S.current.surah) {
       const r = st.range
       if (i < r.from || i > r.to) setRange({ from: i, to: i })
       const from = i < r.from || i > r.to ? i : r.from, to = i < r.from || i > r.to ? i : r.to
@@ -202,7 +214,7 @@ export default function Player({ embedded = null }) {
     at = Math.max(at, start)
     if (!keepPlays) playsRef.current = 0
     const u = unitRef.current, eu = engine.unit
-    unitRef.current = { kind, surah: n, chunk: i }
+    unitRef.current = { kind, surah: n, chunk: i, start, end }
     setSurah(n)
     // same slice already loaded → just seek
     if (u && eu && u.kind === kind && eu.surah === n && Math.abs(eu.start - start) < 0.01 && (eu.end === end || (end == null && kind === 'surah')) && engine.seek(at)) {
@@ -242,6 +254,7 @@ export default function Player({ embedded = null }) {
     prevChunk: () => {
       const l = activeRef.current
       if (l) { if (engine.time - (unitRef.current?.start ?? 0) > 3 || !stepItem(-1)) A.current.seekTo(unitRef.current.start); return }
+      if (unitRef.current?.kind === 'ab') return A.current.seekTo(unitRef.current.start ?? engine.unit.start)   // ↑ in a loop: back to A
       const { surah: n, chunks: ch } = S.current
       const i = chunkAt(ch, engine.time)
       if (engine.time - ch[i].start > 3 || (i === 0 && !nextAvailable(n, -1))) return go(n, { at: ch[i].start })
@@ -271,6 +284,8 @@ export default function Player({ embedded = null }) {
       T.current(on ? `Repeating this ${activeRef.current ? 'item' : S.current.UN[0].toLowerCase()}` : 'Repeat off')
     },
     addCurrent: () => setAdding(S.current.currentItem()),
+    markA: () => C.current.markA(),
+    markB: () => C.current.markB(),
     prevSurah: () => {
       const { surah: n } = S.current
       if (engine.time > 5) return go(n)
@@ -305,14 +320,14 @@ export default function Player({ embedded = null }) {
           else next()
           return
         }
-        const loops = u.kind === 'range' || (u.kind === st.loop)
+        const loops = u.kind === 'range' || u.kind === 'ab' || (u.kind === st.loop)
         const target = st.repeat || Infinity
         if (loops && playsRef.current < target) {
           gapTimer.current = setTimeout(() => engine.replay(), st.gap * 1000)
           return
         }
         if (st.stopAfter === u.kind) { setStopAfter('never'); playsRef.current = 0; return }
-        if (u.kind === 'range') { playsRef.current = 0; return }
+        if (u.kind === 'range' || u.kind === 'ab') { playsRef.current = 0; return }
         const advance = () => {
           if (u.kind === 'chunk' && u.chunk + 1 < st.chunks.length) return go(u.surah, { at: st.chunks[u.chunk + 1].start })
           if (st.stopAfter === 'surah') { setStopAfter('never'); return }
@@ -360,6 +375,8 @@ export default function Player({ embedded = null }) {
     }).then((r) => { if (r && !stale()) setWave({ surah: n, env: r.env, upTo: f.index.duration }) })
       .catch(() => {})
   }), [engine])
+  const waveRef = useRef(null)
+  waveRef.current = wave
   useEffect(() => { playsRef.current = 0; listPlays.current = 0 }, [repeat])
 
   // changing loop mode / stop-after / range rebuilds the unit around the current position
@@ -379,8 +396,44 @@ export default function Player({ embedded = null }) {
   }
   const changeStop = (v) => { setStopAfter(v); rebuild({ stopAfter: v }) }
   const changeRange = (r) => { setRange(r); rebuild({ range: r }, S.current.chunks[r.from].start) }
+  // ---------- A–B loop ----------
+  const headTime = () => (engine.hasUnit ? engine.time : S.current.time)
+  const durNow = () => durationsRef.current[S.current.surah] ?? engine.duration(S.current.surah) ?? null
+  const snap = (t) => { const w = waveRef.current; return w?.surah === S.current.surah && t < w.upTo ? snapQuiet(w.env, t, BUCKETS_PER_SEC) : t }
+  // repeat r = { a, b } of the current surah, starting at `at` (default A)
+  const playAB = (r, at = null) => {
+    const n = S.current.surah, x = { surah: n, ...normAB(r.a, r.b, durNow()) }
+    setAb(x); setRangePick(null); setLoop('ab')
+    go(n, { at: at == null ? x.a : Math.min(Math.max(at, x.a), x.b - 0.3), loop: 'ab', ab: x, play: true })
+    return x
+  }
+  const markA = () => {
+    const t = snap(headTime())
+    if (S.current.loop === 'ab') changeLoop('off')
+    setAb({ surah: S.current.surah, a: t, b: null })
+    toast(`A set at ${fmtT(t)}. Press B where it ends`)
+  }
+  const markB = () => {
+    const r = S.current.ab
+    if (r?.a == null || r.surah !== S.current.surah) { toast('Press A first, where the part starts'); return }
+    const t = snap(headTime())
+    if (t <= r.a + 0.3) { toast('B has to come after A'); return }
+    const x = playAB({ a: r.a, b: t })
+    toast(`Repeating ${fmtT(x.a)}–${fmtT(x.b)}`)
+  }
+  const openAB = () => {   // Repeat menu / button: resume the loop if there is one here, else open the strip to choose
+    const r = S.current.ab
+    if (r?.surah === S.current.surah && r.b != null) playAB(r, headTime() > r.a && headTime() < r.b ? headTime() : null)
+    else if (r?.surah !== S.current.surah) setAb({ surah: S.current.surah, a: null, b: null })
+  }
+  const commitAB = (d, which) => {
+    if (d.b == null) { setAb({ surah: S.current.surah, a: Math.max(0, d.a), b: null }); return }
+    const a = which === 'select' ? snap(d.a) : d.a, b = which === 'select' ? snap(d.b) : d.b
+    playAB({ a, b }, which === 'b' ? b - 2.5 : null)   // after moving B, hear the last moments before it
+  }
+  const closeAB = () => { if (S.current.loop === 'ab') changeLoop('off'); setAb(null) }
   const C = useRef(null)
-  C.current = { changeLoop }
+  C.current = { changeLoop, markA, markB }
   // marker layer switch: chunks change after render, then rebuild
   const firstLayer = useRef(true)
   useEffect(() => {
@@ -486,7 +539,7 @@ export default function Player({ embedded = null }) {
   useEffect(() => {
     const id = setInterval(() => {
       const st = S.current
-      saveState({ surah: st.surah, time: engine.hasUnit ? engine.time : st.time, layer, loop, repeat, gap, speed, list: activeRef.current && { pid: activeRef.current.pid, iid: activeRef.current.iid } })
+      saveState({ surah: st.surah, time: engine.hasUnit ? engine.time : st.time, layer, loop, repeat, gap, speed, ab: st.ab?.b != null ? st.ab : null, list: activeRef.current && { pid: activeRef.current.pid, iid: activeRef.current.iid } })
     }, 2000)
     return () => clearInterval(id)
   }, [engine, layer, loop, repeat, gap, speed])
@@ -547,6 +600,10 @@ export default function Player({ embedded = null }) {
         L: a.loopChunk,
         '/': () => { flushSync(() => setTab('surahs')); searchRef.current?.focus() },   // the box must exist before the next key
         p: a.addCurrent,
+        a: a.markA,
+        A: a.markA,
+        b: a.markB,
+        B: a.markB,
         t: () => setDialog('stats'),
         '-': () => stepSpeed(-1),
         '=': () => stepSpeed(1),
@@ -598,6 +655,7 @@ export default function Player({ embedded = null }) {
         chunk: i, chunks: ch.length, label: c?.label || null, start: c?.start ?? 0, end: c?.end ?? total,
         time: t, total, playing: engine.playing, loop: st.loop, unit: st.UN[0],
         list: l ? l.name : null, ...asItem,
+        ...(u?.kind === 'ab' && u.surah === st.surah ? { label: `A–B ${fmtT(u.start)}–${fmtT(u.end)}`, start: u.start, end: u.end } : null),
       }
     }
     const onMsg = (msg, _sender, reply) => {
@@ -639,14 +697,15 @@ export default function Player({ embedded = null }) {
     toast(`Repeating ${rowLabel(chunks[i], i)}`)
   }
   const hearJoin = (i) => {
-    if (loop === 'chunk' || loop === 'range') setLoop('off')
+    if (loop === 'chunk' || loop === 'range' || loop === 'ab') setLoop('off')
     if (stopAfter !== 'never') setStopAfter('never')
     go(surah, { at: Math.max(0, chunks[i].start - 3), loop: 'off', stopAfter: 'never' })
     toast(`Playing 3 s before ${rowLabel(chunks[i], i)}`)
   }
   // what "add to playlist" means right now: the repeated range if there is one, else the part being played
   const rangeOn = loop === 'range' && range && u0?.kind === 'range' && u0.surah === surah && range.to < chunks.length   // a range left over from another surah doesn't count
-  S.current.currentItem = () => (rangeOn ? makeItem(surah, chunks, range.from, range.to, lib?.layers[layer]?.name) : makeItem(surah, chunks, ci, ci, lib?.layers[layer]?.name))
+  const abOn = loop === 'ab' && ab?.b != null && ab.surah === surah && u0?.kind === 'ab' && u0.surah === surah
+  S.current.currentItem = () => (abOn ? abItem(surah, ab, lib?.layers[layer]?.name) : rangeOn ? makeItem(surah, chunks, range.from, range.to, lib?.layers[layer]?.name) : makeItem(surah, chunks, ci, ci, lib?.layers[layer]?.name))
   const addRows = (from, to) => setAdding(makeItem(surah, chunks, from, to, lib?.layers[layer]?.name))
   const removeItem = (pid, iid) => {
     const pos = listsRef.current.find((l) => l.id === pid)?.items.findIndex((x) => x.id === iid)
@@ -725,13 +784,13 @@ export default function Player({ embedded = null }) {
   const actList = active && lists.find((l) => l.id === active.pid)
   const actPos = actList ? actList.items.findIndex((x) => x.id === active.iid) : -1
   const item = active && u0?.kind === 'item' ? u0 : null      // playlist mode: the bar shows the whole item
-  const barStart = item ? item.start : chunk?.start ?? 0
-  const barLen = item ? ((item.end ?? total) != null ? (item.end ?? total) - item.start : null) : chunkLen
-  const barPos = item ? Math.max(0, time - item.start) : chunkPos
+  const barStart = abOn ? ab.a : item ? item.start : chunk?.start ?? 0
+  const barLen = abOn ? ab.b - ab.a : item ? ((item.end ?? total) != null ? (item.end ?? total) - item.start : null) : chunkLen
+  const barPos = abOn ? Math.max(0, time - ab.a) : item ? Math.max(0, time - item.start) : chunkPos
   const unitWord = item ? 'item' : UN[0].toLowerCase()
   const unitLine = multi ? `${UN[0]} ${ci + 1} of ${chunks.length}` : 'Whole surah'
   const openWords = opening(chunk)
-  const repeatText = loop === 'off' ? 'Repeat' : `${loop === 'chunk' ? (item ? 'Item' : UN[0]) : loop === 'surah' ? 'Surah' : loop === 'list' ? 'Playlist' : 'Range'}${repeat ? ` ×${repeat}` : ''}`
+  const repeatText = loop === 'off' ? 'Repeat' : `${loop === 'chunk' ? (item ? 'Item' : UN[0]) : loop === 'surah' ? 'Surah' : loop === 'list' ? 'Playlist' : loop === 'ab' ? 'A–B' : 'Range'}${repeat ? ` ×${repeat}` : ''}`
   const sleepText = sleepAt ? fmt((sleepAt - now) / 1000) : stopAfter === 'chunk' ? `End of ${unitWord}` : stopAfter === 'surah' ? 'End of surah' : 'Sleep'
 
   return (
@@ -796,10 +855,20 @@ export default function Player({ embedded = null }) {
               {chunk?.label && <span className="pl-verses">{chunk.label}</span>}
               {openWords && <span className="pl-opening" lang="ar" dir="rtl">{openWords}</span>}
               {chunkLen != null && <span className="pl-muted pl-tabular">{fmt(chunkPos)} / {fmt(chunkLen)}</span>}
+              {ab?.surah !== surah && <button className="pl-btn pl-small-btn pl-ab-open" onClick={openAB} title="Repeat any stretch you highlight  A / B"><I.AB size={16} /> A–B loop</button>}
             </div>
             <Timeline chunks={chunks} total={total} time={time} ci={ci} range={loop === 'range' ? range : null} busy={busy}
               unitName={UN[0]} starts={opening} onSeek={(t) => A.current.seekTo(t)}
-              wave={wave?.surah === surah ? wave : null} />
+              wave={wave?.surah === surah ? wave : null}
+              ab={ab?.surah === surah && ab.a != null ? { a: ab.a, b: ab.b, on: abOn } : null}
+              onSelect={(a, b) => { const x = playAB({ a: snap(a), b: snap(b) }); toast(`Repeating ${fmtT(x.a)}–${fmtT(x.b)}`) }} />
+            {ab?.surah === surah && (
+              <LoopStrip ab={ab} on={abOn} time={time} total={total} wave={wave?.surah === surah ? wave : null}
+                part={item ? { start: item.start, end: item.end ?? total } : chunk ? { start: chunk.start, end: chunk.end ?? total } : null}
+                onCommit={commitAB} onSeek={(t) => A.current.seekTo(t)} onSetHere={(k) => (k === 'a' ? markA() : markB())}
+                onToggle={() => { if (abOn) { changeLoop('off'); toast('A–B loop paused') } else playAB(ab) }}
+                onShift={(d) => playAB(shiftAB(ab, d, durNow()))} onAdd={() => setAdding(abItem(surah, ab, layerName))} onClose={closeAB} />
+            )}
             {error && <p className="pl-error" role="alert">{error}</p>}
           </section>
 
@@ -880,11 +949,11 @@ export default function Player({ embedded = null }) {
       </div>
 
       <footer className="pl-bar" aria-label="Player">
-        <Scrubber start={barStart} len={barLen} pos={barPos} label={`Position in ${item || multi ? unitWord : 'surah'}`} onSeek={(t) => A.current.seekTo(t)} />
+        <Scrubber start={barStart} len={barLen} pos={barPos} label={`Position in ${abOn ? 'loop' : item || multi ? unitWord : 'surah'}`} onSeek={(t) => A.current.seekTo(t)} />
         <div className="pl-bar-inner">
           <div className="pl-np">
             <div className="pl-np-title">{info.tr}<span className="pl-np-ar" lang="ar">{info.ar}</span></div>
-            <div className="pl-np-sub">{item ? `${actList?.name ?? 'Playlist'}${actPos >= 0 ? ` · ${actPos + 1} of ${actList.items.length} · ${actList.items[actPos].label}` : ''}` : `${multi ? `${unitLine} · ` : ''}${chunk?.label || 'Whole surah'}`}{barLen != null && <span className="pl-np-clock"> · {fmt(barPos)} / {fmt(barLen)}</span>}</div>
+            <div className="pl-np-sub">{abOn ? `A–B loop · ${fmtT(ab.a)}–${fmtT(ab.b)}` : item ? `${actList?.name ?? 'Playlist'}${actPos >= 0 ? ` · ${actPos + 1} of ${actList.items.length} · ${actList.items[actPos].label}` : ''}` : `${multi ? `${unitLine} · ` : ''}${chunk?.label || 'Whole surah'}`}{barLen != null && <span className="pl-np-clock"> · {fmt(barPos)} / {fmt(barLen)}</span>}</div>
           </div>
           <div className="pl-transport">
             <button className="pl-iconbtn pl-wide-only" aria-label="Previous surah" title="Previous surah  [" onClick={() => A.current.prevSurah()}><I.SkipBack size={18} /></button>
@@ -900,11 +969,11 @@ export default function Player({ embedded = null }) {
           <div className="pl-np-time pl-tabular">{fmt(barPos)}<span> / {fmt(barLen)}</span></div>
           <div className="pl-opts">
             <Popover label="Repeat" icon={loop === 'chunk' ? <I.Repeat1 size={18} /> : <I.Repeat size={18} />} text={repeatText} active={loop !== 'off'} className="pl-pop-repeat">
-              <Choice title="Repeat" value={loop} onChange={(k) => changeLoop(k)}
-                options={item ? [['off', 'Off'], ['chunk', 'This item'], ['list', 'This playlist']] : [['off', 'Off'], ['chunk', `This ${UN[0].toLowerCase()}`], ['surah', 'This surah'], ...(multi ? [['range', 'Range']] : [])]} />
+              <Choice title="Repeat" value={loop} onChange={(k) => (k === 'ab' ? openAB() : changeLoop(k))}
+                options={item ? [['off', 'Off'], ['chunk', 'This item'], ['list', 'This playlist'], ['ab', 'A–B']] : [['off', 'Off'], ['chunk', `This ${UN[0].toLowerCase()}`], ['surah', 'This surah'], ...(multi ? [['range', 'Range']] : []), ['ab', 'A–B']]} />
               {loop !== 'off' && <Choice title="How many times" value={repeat} onChange={setRepeat} options={REPEATS.map((r) => [r, r ? `×${r}` : '∞'])} />}
               {loop !== 'off' && <Choice title="Pause between" value={gap} onChange={setGap} options={GAPS.map((g) => [g, g ? `${g} s` : 'None'])} />}
-              {loop !== 'off' && repeat > 0 && <p className="pl-panel-note">{loop === 'list' ? `The playlist stops after ×${repeat}.` : <>After ×{repeat}, it moves on to the next {loop === 'surah' ? 'surah' : loop === 'range' ? 'item — the range stops' : unitWord}.</>}</p>}
+              {loop !== 'off' && repeat > 0 && <p className="pl-panel-note">{loop === 'list' ? `The playlist stops after ×${repeat}.` : loop === 'ab' ? `The A–B loop stops after ×${repeat}.` : <>After ×{repeat}, it moves on to the next {loop === 'surah' ? 'surah' : loop === 'range' ? 'item — the range stops' : unitWord}.</>}</p>}
               {loop === 'range' && range && multi && (
                 <div className="pl-range">
                   <select aria-label="Range start" value={range.from} onChange={(e) => { const f = +e.target.value; changeRange({ from: f, to: Math.max(f, range.to) }) }}>
@@ -941,6 +1010,7 @@ export default function Player({ embedded = null }) {
             ['Space', 'Play / pause'], ['← →', 'Back / forward 5 s'], ['Shift ← →', 'Back / forward 30 s'],
             ['↑ ↓', `Previous / next ${UN[0].toLowerCase()}`], ['[ ]', 'Previous / next surah'], ['L', `Repeat this ${UN[0].toLowerCase()} on / off`],
             ['Shift-click', 'Repeat a range of rows'], ['- =', 'Slower / faster'], ['/', 'Search surahs or verses (2:255)'], ['S', 'Show surah list (small screens)'],
+            ['A', 'A–B loop: mark the start'], ['B', 'A–B loop: mark the end and repeat'], ['Shift-drag', 'Highlight part of the timeline to repeat'],
             ['P', `Add this ${UN[0].toLowerCase()} to a playlist`], ['T', 'Listening stats'], ['?', 'This help'], ['Media keys', `Play / pause, previous / next ${UN[0].toLowerCase()}`],
           ].map(([k, t]) => (
             <div key={k} className="pl-keyrow"><span>{(/^[A-Z][a-z]+[- ][a-z]+$/.test(k) ? [k] : k.split(' ')).map((x, j) => <kbd key={j}>{x}</kbd>)}</span><span>{t}</span></div>

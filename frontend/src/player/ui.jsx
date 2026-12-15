@@ -84,7 +84,7 @@ export function useToast() {
 // over the current unit; not-yet-decoded part is a dashed baseline. Redrawn only when the unit, size, data or theme
 // change — the play head is a DOM element, so time updates never touch the canvas.
 const WAVELEN = 10   // px per sine period, constant at any width
-function Wave({ env, upTo, total, from, to, past }) {
+export function Wave({ env, upTo, total, from, to, past, view = null, bps = 4 }) {
   const ref = useRef(null)
   const [size, setSize] = useState(null)
   const [scheme, setScheme] = useState(0)
@@ -108,13 +108,16 @@ function Wave({ env, upTo, total, from, to, past }) {
     const css = getComputedStyle(c)
     const col = (v) => css.getPropertyValue(v).trim()
     const W = size.w, mid = size.h / 2, amp = size.h / 2 - 3
-    const n = env.length, perPx = n / W
-    const doneX = Math.min(W, (upTo / total) * W)
+    const v0 = view ? view[0] : 0, span = view ? Math.max(0.1, view[1] - view[0]) : total
+    const X = (t) => ((t - v0) / span) * W                  // seconds → x
+    const n = env.length, perPx = view ? (span * bps) / W : n / W, b0 = view ? v0 * bps : 0
+    const doneX = Math.max(0, Math.min(W, X(upTo)))
     // mean loudness under each pixel, lightly smoothed, then stretched between the surah's 5th and 98th
     // percentile so swells and pauses stay visible even when one pixel covers several seconds
     const P = Math.ceil(W) + 1, lv = new Float32Array(P)
     for (let x = 0; x < P; x++) {
-      const a = x * perPx
+      const a = b0 + x * perPx
+      if (a >= n) { lv[x] = 0; continue }
       if (perPx < 1) {
         const i = Math.min(n - 1, Math.floor(a)), f = a - i
         lv[x] = (env[i] * (1 - f) + env[Math.min(n - 1, i + 1)] * f) / 255
@@ -141,7 +144,7 @@ function Wave({ env, upTo, total, from, to, past }) {
       g.strokeStyle = color; g.lineWidth = width; g.globalAlpha = alpha; g.lineJoin = 'round'; g.lineCap = 'round'
       g.stroke(); g.globalAlpha = 1
     }
-    const x0 = (from / total) * W, x1 = (to / total) * W, xp = (past / total) * W
+    const x0 = X(from), x1 = X(to), xp = X(past)
     stroke(0, xp, col('--pl-text'), 1.1, 0.42)          // already played
     stroke(xp, W, col('--pl-muted'), 1.1, 0.4)          // still to come
     stroke(x0, x1, col('--pl-accent'), 2.4)             // current unit, bold
@@ -149,7 +152,7 @@ function Wave({ env, upTo, total, from, to, past }) {
       g.setLineDash([3, 4]); g.beginPath(); g.moveTo(doneX, mid); g.lineTo(W, mid)
       g.strokeStyle = col('--pl-muted'); g.globalAlpha = 0.5; g.lineWidth = 1; g.stroke(); g.setLineDash([]); g.globalAlpha = 1
     }
-  }, [env, upTo, total, from, to, past, size, scheme])
+  }, [env, upTo, total, from, to, past, size, scheme, view?.[0], view?.[1], bps]) // eslint-disable-line react-hooks/exhaustive-deps
   return <canvas ref={ref} className="pl-wave" aria-hidden="true" />
 }
 
@@ -193,10 +196,12 @@ export function Scrubber({ start, len, pos, onSeek, label }) {
 }
 
 // Surah map: one band per unit (width ∝ duration), hover tooltip, click / drag to seek, progress inside the current band.
-export function Timeline({ chunks, total, time, ci, range, busy, unitName, starts, onSeek, wave }) {
+// ab: { a, b, on } A–B loop drawn over the bands; Shift-drag highlights a stretch and hands it to onSelect(a, b).
+export function Timeline({ chunks, total, time, ci, range, busy, unitName, starts, onSeek, wave, ab = null, onSelect }) {
   const bar = useRef(null)
   const [hover, setHover] = useState(null)   // { x, t, i }
   const [drag, setDrag] = useState(null)     // t while dragging
+  const [sel, setSel] = useState(null)       // { t0, t } while Shift-dragging a loop
   const ready = !!total
   const at = (e) => {
     const r = bar.current.getBoundingClientRect()
@@ -223,11 +228,21 @@ export function Timeline({ chunks, total, time, ci, range, busy, unitName, start
         aria-valuemax={Math.round(total || 0)}
         aria-valuenow={Math.round(shown || 0)}
         aria-valuetext={cur ? `${label(ci)}, ${fmt(shown - cur.start)} of ${fmt(curEnd - cur.start)}` : fmt(shown)}
-        onPointerDown={(e) => { if (!ready) return; e.currentTarget.setPointerCapture(e.pointerId); setDrag(at(e).t) }}
-        onPointerMove={(e) => { if (!ready) return; const h = at(e); setHover(h); if (drag != null) setDrag(h.t) }}
-        onPointerUp={(e) => { if (drag == null) return; const t = at(e).t; setDrag(null); onSeek(t) }}
-        onPointerCancel={() => setDrag(null)}
-        onPointerLeave={() => { if (drag == null) setHover(null) }}
+        onPointerDown={(e) => {
+          if (!ready || e.button > 0) return
+          e.currentTarget.setPointerCapture(e.pointerId)
+          const t = at(e).t
+          if (e.shiftKey && onSelect) setSel({ t0: t, t }); else setDrag(t)
+        }}
+        onPointerMove={(e) => { if (!ready) return; const h = at(e); setHover(h); if (sel) setSel({ ...sel, t: h.t }); else if (drag != null) setDrag(h.t) }}
+        onPointerUp={(e) => {
+          const t = at(e).t
+          if (sel) { setSel(null); if (Math.abs(t - sel.t0) * (bar.current.getBoundingClientRect().width / total) > 3) onSelect(Math.min(sel.t0, t), Math.max(sel.t0, t)); return }
+          if (drag == null) return
+          setDrag(null); onSeek(t)
+        }}
+        onPointerCancel={() => { setDrag(null); setSel(null) }}
+        onPointerLeave={() => { if (drag == null && !sel) setHover(null) }}
       >
         {chunks.map((c, i) => {
           const end = c.end ?? total
@@ -242,6 +257,11 @@ export function Timeline({ chunks, total, time, ci, range, busy, unitName, start
           )
         })}
         {hasWave && <Wave env={wave.env} upTo={wave.upTo} total={total} from={cur?.start ?? 0} to={curEnd ?? total} past={cur?.start ?? 0} />}
+        {ready && (sel || ab?.b != null) && (() => {
+          const a = sel ? Math.min(sel.t0, sel.t) : ab.a, b = sel ? Math.max(sel.t0, sel.t) : ab.b
+          return <div className={`pl-abzone${sel || ab.on ? ' on' : ''}`} style={{ left: `${(a / total) * 100}%`, width: `max(4px, ${((b - a) / total) * 100}%)` }} />
+        })()}
+        {ready && ab?.a != null && ab.b == null && !sel && <div className="pl-abmark" style={{ left: `${(ab.a / total) * 100}%` }} />}
         {ready && <div className="pl-head" style={{ left: `${Math.min(100, (shown / total) * 100)}%` }} />}
         {hover && ready && (
           <div className="pl-tip" style={{ left: Math.min(Math.max(hover.x, 90), hover.w - 90) }}>

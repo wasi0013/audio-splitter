@@ -32,6 +32,8 @@ export const Join = (p) => <S {...p}><path d="M12 3v18" strokeDasharray="2 3" />
 export const Stats = (p) => <S {...p}><path d="M5 20v-7M12 20V4M19 20v-11" /></S>
 export const Plus = (p) => <S {...p}><path d="M12 5v14M5 12h14" /></S>
 export const Back = (p) => <S {...p}><path d="m15 6-6 6 6 6" /></S>
+export const Fwd = (p) => <S {...p}><path d="m9 6 6 6-6 6" /></S>
+export const AB = (p) => <S {...p}><path d="M4 5v14M20 5v14" /><path d="M4 12h16" strokeDasharray="2 3" /><path d="m8 9-3 3 3 3M16 9l3 3-3 3" /></S>
 export const Up = (p) => <S {...p}><path d="m6 15 6-6 6 6" /></S>
 export const Down = (p) => <S {...p}><path d="m6 9 6 6 6-6" /></S>
 export const Trash = (p) => <S {...p}><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5" /></S>
