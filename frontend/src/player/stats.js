@@ -1,6 +1,7 @@
 // Listening stats, kept in this browser only.
 // Stored shape: { v: 1, days: { 'YYYY-MM-DD': { t: seconds, c: parts finished, s: { surah: seconds } } },
-//                 parts: { key: { s: surah, l: label, at: start time, n: times finished, last: ms } } }
+//                 parts: { key: { s: surah, l: label, at: start time, e: end time, n: times finished, last: ms } } }
+// A part gets an entry (n = 0) once it has been listened to for a while, so "recent" includes parts not finished yet.
 export const STATS_KEY = 'recitation-player:stats'
 
 const empty = () => ({ v: 1, days: {}, parts: {} })
@@ -22,7 +23,7 @@ export function merge(data, delta) {
     x.t += d.t; x.c += d.c
     for (const [s, t] of Object.entries(d.s)) x.s[s] = (x.s[s] || 0) + t
   }
-  for (const [k, p] of Object.entries(delta.parts)) data.parts[k] = { ...p, n: (data.parts[k]?.n || 0) + p.n }
+  for (const [k, p] of Object.entries(delta.parts)) data.parts[k] = { ...data.parts[k], ...p, n: (data.parts[k]?.n || 0) + p.n }
   return data
 }
 
@@ -51,20 +52,26 @@ export class Tracker {
 
   hear(surah, c, a, b, day, date) {
     const key = c.label || `${surah}@${Math.round(c.start)}`
-    if (this.part?.key !== key || this.part.start !== c.start || this.part.end !== c.end) this.part = { key, start: c.start, end: c.end, heard: new Set() }
+    if (this.part?.key !== key || this.part.start !== c.start || this.part.end !== c.end) this.part = { key, start: c.start, end: c.end, heard: new Set(), seen: false }
     const { heard } = this.part
     for (let k = Math.floor(a - c.start); k <= Math.floor(b - c.start); k++) heard.add(k)
+    const entry = (n) => ({ s: surah, l: c.label || null, at: c.start, e: c.end ?? null, n: (this.pending.parts[key]?.n || 0) + n, last: date.getTime() })
+    if (!this.part.seen && heard.size >= Math.min(SEEN, (c.end != null ? c.end - c.start : Infinity) * 0.5)) {
+      this.part.seen = true
+      this.pending.parts[key] = entry(0)   // listened to: now on the recent list
+    }
     if (c.end == null || b < c.end - 0.35 || heard.size < (c.end - c.start) * 0.9) return
     this.part = null
     day.c += 1
-    this.pending.parts[key] = { s: surah, l: c.label || null, at: c.start, n: (this.pending.parts[key]?.n || 0) + 1, last: date.getTime() }
+    this.pending.parts[key] = entry(1)
   }
 
   // read-merge-write, so two open tabs add up instead of overwriting each other
+  // returns true when something was written
   flush() {
-    if (!Object.keys(this.pending.days).length) return
+    if (!Object.keys(this.pending.days).length && !Object.keys(this.pending.parts).length) return false
     const data = merge(loadStats(), this.pending)
-    try { localStorage.setItem(STATS_KEY, JSON.stringify(data)); this.pending = empty() } catch { /* full or private mode: keep it pending */ }
+    try { localStorage.setItem(STATS_KEY, JSON.stringify(data)); this.pending = empty(); return true } catch { return false /* full or private mode: keep it pending */ }
   }
   reset() { this.pending = empty(); this.part = null }
 }
@@ -121,9 +128,17 @@ export function summary(data, period, today = new Date()) {
     today: data.days[dayKey(today)]?.t || 0,
     all: Object.values(data.days).reduce((a, x) => a + x.t, 0),
     ...streaks(data.days, today),
-    parts: Object.entries(data.parts).map(([key, p]) => ({ key, ...p })).sort((a, b) => b.n - a.n || b.last - a.last),
+    parts: topParts(data, Infinity),
   }
 }
+
+// ---------- automatic playlists ----------
+const SEEN = 15   // seconds of a part (or half of a short one) that put it on the recent list
+const partList = (data) => Object.entries(data.parts).map(([key, p]) => ({ key, ...p }))
+// the last k parts listened to, newest first
+export const recentParts = (data, k = 10) => partList(data).sort((a, b) => b.last - a.last).slice(0, k)
+// the k parts finished most often (ties: the more recent first)
+export const topParts = (data, k = 50) => partList(data).filter((p) => p.n > 0).sort((a, b) => b.n - a.n || b.last - a.last).slice(0, k)
 
 // 45 s · 12 min · 3 h 5 min
 export function dur(s) {

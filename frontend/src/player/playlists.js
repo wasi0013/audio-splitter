@@ -57,3 +57,29 @@ export function move(items, from, to) {
   out.splice(Math.max(0, Math.min(out.length, to)), 0, x)
   return out
 }
+
+// ---------- automatic playlists (Recent, Most played) from listening stats ----------
+const clock = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
+const partAt = (chunks, t) => { let i = 0; while (i + 1 < chunks.length && chunks[i + 1].start <= t + 0.05) i++; return i }
+
+// stats parts ({ key, s, l, at, e, n, last }) → playlist items, at most k, one per part. A part is found again by its
+// verses in the current markers, else by its stored times. chunksOf(surah) → that surah's parts.
+export function autoItems(parts, chunksOf, layer = null, k = Infinity) {
+  const out = [], seen = new Set()
+  for (const p of parts) {
+    if (out.length >= k) break
+    const ch = chunksOf(p.s)
+    let i = p.l ? ch.findIndex((c) => c.label === p.l) : -1
+    let it
+    if (i < 0 && p.e != null) it = { surah: p.s, layer, vFrom: null, vTo: null, start: p.at, end: p.e, label: p.l || `${clock(p.at)}–${clock(p.e)}` }
+    else {
+      if (i < 0) i = partAt(ch, p.at)
+      it = makeItem(p.s, ch, i, i, layer)
+    }
+    const where = `${it.surah}@${Math.round(it.start)}`
+    if (seen.has(where)) continue
+    seen.add(where)
+    out.push({ ...it, id: `auto:${p.key}`, plays: p.n })
+  }
+  return out
+}

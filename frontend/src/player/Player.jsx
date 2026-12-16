@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { Engine } from './engine'
-import { SURAHS, matchSurahs, buildChunks, canPickFolders, loadConfig, saveConfig, openLibrary, permissionState, pickFolder, FolderTimeout } from './library'
+import { SURAHS, matchSurahs, buildChunks, canPickFolders, loadConfig, saveConfig, openLibrary, pickFolder, FolderTimeout } from './library'
+import { folderStates, requestFolders, accessStep, dirsOf } from './folders'
 import { estimateDuration, estimateDurationUrl } from './mp3Index'
 import { computeEnvelope } from './waveform'
-import { loadLists, saveLists, newList, makeItem, resolveItem, LISTS_KEY } from './playlists'
-import { Tracker, clearStats } from './stats'
+import { loadLists, saveLists, newList, makeItem, resolveItem, autoItems, uid, LISTS_KEY } from './playlists'
+import { Tracker, clearStats, loadStats, recentParts, topParts } from './stats'
 import PlaylistPanel, { AddTo } from './PlaylistPanel'
 import LoopStrip from './LoopStrip'
 import { normAB, snapQuiet, shiftAB, abItem, fmtT } from './abloop'
@@ -53,6 +54,9 @@ export default function Player({ embedded = null }) {
   if (import.meta.env.DEV) window.__engine = engine
   const [cfg, setCfg] = useState(null)
   const [status, setStatus] = useState('loading') // loading | setup | reconnect | ready
+  const [access, setAccess] = useState(null)       // reconnect screen: { states: [{ name, state }], unreachable, next }
+  const [asking, setAsking] = useState(false)      // waiting on Chrome's permission prompt
+  const [slow, setSlow] = useState(false)          // still loading after a moment (a drive waking up)
   const [error, setError] = useState(null)
   const [lib, setLib] = useState(null)
   const [layer, setLayer] = useState(saved.layer ?? 0)
@@ -88,6 +92,9 @@ export default function Player({ embedded = null }) {
   const unitRef = useRef(null)      // { kind: 'surah'|'chunk'|'range', surah, chunk } or { kind: 'item', surah, start, end }
   const activeRef = useRef(null)    // same as `active`, readable before the next render
   const listsRef = useRef(lists)
+  const allRef = useRef([])        // automatic lists + your playlists, as shown
+  const frozenRef = useRef(null)   // { pid, items }: an automatic list keeps its order while it is being played
+  const findList = (pid) => allRef.current.find((l) => l.id === pid)
   const listPlays = useRef(0)
   const playsRef = useRef(0)
   const gapTimer = useRef(null)
@@ -142,8 +149,8 @@ export default function Player({ embedded = null }) {
     return () => window.removeEventListener('storage', on)
   }, [])
   const leaveList = useCallback(() => {
-    const l = listsRef.current.find((x) => x.id === activeRef.current?.pid)
-    setAct(null)
+    const l = findList(activeRef.current?.pid)
+    setAct(null); frozenRef.current = null
     setLoop((k) => (k === 'list' ? 'off' : k))
     if (l) T.current(`Left playlist “${l.name}”`)
   }, [setAct])
@@ -151,10 +158,11 @@ export default function Player({ embedded = null }) {
   // Play one playlist item as its own unit. Returns false if the item or its audio is gone.
   const playItem = useCallback((pid, iid, { at = null, play = true, restore = false } = {}) => {
     const st = S.current
-    const it = listsRef.current.find((l) => l.id === pid)?.items.find((x) => x.id === iid)
+    const it = findList(pid)?.items.find((x) => x.id === iid)
     if (!it || !st.lib?.audio.has(it.surah)) return false
     clearTimeout(gapTimer.current)
     if (activeRef.current?.pid !== pid) {   // starting a playlist: drop repeat modes that would keep it from moving on
+      frozenRef.current = findList(pid)?.auto ? { pid, items: findList(pid).items } : null
       listPlays.current = 0
       setRangePick(null)
       if (!restore && (st.loop === 'surah' || st.loop === 'range' || st.loop === 'ab' || (st.loop === 'chunk' && !st.repeat))) setLoop('off')
@@ -178,7 +186,7 @@ export default function Player({ embedded = null }) {
   // next / previous playable item; `wrap` continues at the other end
   const stepItem = useCallback((dir, wrap = false) => {
     const a = activeRef.current, st = S.current
-    const items = listsRef.current.find((l) => l.id === a?.pid)?.items
+    const items = findList(a?.pid)?.items
     if (!items?.length) return false
     let i = items.findIndex((x) => x.id === a.iid)
     if (i < 0) i = (a.pos ?? 0) - (dir > 0 ? 1 : 0)   // the playing item was removed: go on from where it was
@@ -344,7 +352,8 @@ export default function Player({ embedded = null }) {
 
   // listening stats: every play-head update is a sample; see stats.js for what counts
   const tracker = useMemo(() => new Tracker(), [])
-  const flushStats = useCallback(() => tracker.flush(), [tracker])
+  const [statsVer, setStatsVer] = useState(0)   // bumps when stats were written, so the automatic lists refresh
+  const flushStats = useCallback(() => { if (tracker.flush()) setStatsVer((v) => v + 1) }, [tracker])
   useEffect(() => {
     const sample = () => {
       const u = engine.unit
@@ -441,6 +450,12 @@ export default function Player({ embedded = null }) {
     rebuild({})
   }, [layer]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (status !== 'loading') { setSlow(false); return }
+    const id = setTimeout(() => setSlow(true), 2000)
+    return () => clearTimeout(id)
+  }, [status])
+
   // ---------- library ----------
   const openIt = useCallback(async (c) => {
     try {
@@ -465,18 +480,20 @@ export default function Player({ embedded = null }) {
         Promise.all([worker(), worker(), worker(), worker()])
       }
     } catch (e) {
-      if (e instanceof FolderTimeout) { foldersUnavailable(c); return }
+      if (e instanceof FolderTimeout) { foldersUnreachable(c); return }
       setError(e.message); setStatus('setup')
     }
   }, [layer]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // saved folders that no longer answer: forget them and ask for them again (URL sources are kept)
-  const foldersUnavailable = (c) => {
-    const names = [c.audio, ...(c.layers || [])].filter((x) => x?.kind === 'dir').map((x) => `“${x.handle.name}”`)
-    setCfg({ ...c, audio: c.audio?.kind === 'dir' ? null : c.audio, layers: (c.layers || []).filter((x) => x.kind !== 'dir') })
-    setError(`Couldn’t open your saved folder${names.length > 1 ? 's' : ''} ${names.join(' and ')}. If ${names.length > 1 ? 'they were' : 'it was'} moved or ${names.length > 1 ? 'are' : 'is'} on a drive that isn’t connected, fix that and reload, or choose the folder${names.length > 1 ? 's' : ''} again.`)
-    setStatus('setup')
+  // Saved folders are never forgotten here: no permission yet, or no answer (drive asleep or unplugged), both lead to
+  // the reconnect screen, which retries with the same folders.
+  const needAccess = (states) => {
+    const step = accessStep(states)
+    if (step.open) return false
+    setAccess({ states, ...step }); setStatus('reconnect')
+    return true
   }
+  const foldersUnreachable = (c) => needAccess(dirsOf(c).map((h) => ({ name: h.name, state: 'unavailable' })))
 
   useEffect(() => {
     (async () => {
@@ -488,10 +505,8 @@ export default function Player({ embedded = null }) {
       } else c = await loadConfig()
       if (!c?.audio) { setStatus('setup'); setCfg(c); return }
       setCfg(c)
-      const perm = await permissionState(c)
-      if (perm === 'unavailable') { foldersUnavailable(c); return }
-      if (perm !== 'granted') { setStatus('reconnect'); return }
-      openIt(c)
+      if (c.audio.kind === 'dir' && needAccess(await folderStates(c))) return
+      await openIt(c)
     })().catch((e) => { setError(e.message); setStatus('setup') })
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -524,10 +539,18 @@ export default function Player({ embedded = null }) {
     } catch { /* cancelled */ }
   }
   const removeLayer = (i) => updateCfg({ ...cfg, layers: cfg.layers.filter((_, k) => k !== i) })
+  // one click → Chrome's prompt(s). requestFolders asks before awaiting anything else, so the click still counts.
   const reconnect = async () => {
-    const perm = await permissionState(cfg, true).catch(() => 'unavailable')
-    if (perm === 'granted') openIt(cfg)
-    else if (perm === 'unavailable') foldersUnavailable(cfg)
+    setAsking(true)
+    const states = await requestFolders(cfg).finally(() => setAsking(false))
+    if (needAccess(states)) return
+    setStatus('loading'); setAccess(null)
+    openIt(cfg)
+  }
+  const dropLayer = (name) => {   // a marker folder that is gone for good
+    const c = { ...cfg, layers: cfg.layers.filter((l) => !(l.kind === 'dir' && l.handle.name === name)) }
+    setCfg(c); saveConfig(c)
+    if (!needAccess(access.states.filter((x) => x.name !== name))) { setStatus('loading'); setAccess(null); openIt(c) }
   }
   const useUrls = () => {
     if (!urlForm.audio.trim()) return
@@ -556,7 +579,7 @@ export default function Player({ embedded = null }) {
   const label = chunk?.label || (chunks.length > 1 ? `${UN[0]} ${ci + 1}` : info.tr)
   useEffect(() => {
     if (!('mediaSession' in navigator)) return
-    const l = active && lists.find((x) => x.id === active.pid), k = l ? l.items.findIndex((x) => x.id === active.iid) : -1
+    const l = active && findList(active.pid), k = l ? l.items.findIndex((x) => x.id === active.iid) : -1
     navigator.mediaSession.metadata = new window.MediaMetadata({
       title: `${info.tr} · ${k >= 0 ? l.items[k].label : label}`,
       artist: k >= 0 ? `${l.name} · ${k + 1} of ${l.items.length}` : chunks.length > 1 ? `${UN[0]} ${ci + 1} of ${chunks.length}` : `Surah ${surah}`,
@@ -646,7 +669,7 @@ export default function Player({ embedded = null }) {
       const i = shownChunk(unitRef.current, st.surah, ch, t)
       const total = durationsRef.current[st.surah] ?? null
       const c = ch[i]
-      const u = unitRef.current, l = u?.kind === 'item' && listsRef.current.find((x) => x.id === activeRef.current?.pid)
+      const u = unitRef.current, l = u?.kind === 'item' && findList(activeRef.current?.pid)
       const k = l ? l.items.findIndex((x) => x.id === activeRef.current.iid) : -1
       // during a playlist the "part" a remote sees is the playlist item
       const asItem = k >= 0 ? { chunk: k, chunks: l.items.length, label: l.items[k].label, start: u.start, end: u.end ?? total, unit: 'Item' } : null
@@ -677,7 +700,18 @@ export default function Player({ embedded = null }) {
   const opening = useCallback((c) => (c?.vFrom && starts ? starts[surah - 1]?.[c.vFrom - 1] : null), [starts, surah])
 
 
-  // ---------- view helpers ----------
+  // ---------- automatic playlists ----------
+  const layerNm = lib?.layers[layer]?.name ?? null
+  const autoLists = useMemo(() => {
+    const d = loadStats()
+    return [
+      { id: '@recent', auto: 'recent', name: 'Recent', items: autoItems(recentParts(d, 40), chunksOf, layerNm, 10) },
+      { id: '@top', auto: 'top', name: 'Most played', items: autoItems(topParts(d, 100), chunksOf, layerNm, 50) },
+    ]
+  }, [statsVer, chunksOf, layerNm]) // eslint-disable-line react-hooks/exhaustive-deps
+  const allLists = [...autoLists.map((l) => (frozenRef.current?.pid === l.id ? { ...l, items: frozenRef.current.items } : l)), ...lists]
+  allRef.current = allLists
+
   const rowLabel = (c, i) => c?.label || (chunks.length > 1 ? `${UN[0]} ${i + 1}` : info.tr)
   const pickRow = (i, e) => {
     const from = rangePick?.from ?? (e?.shiftKey ? (loop === 'range' && range ? range.from : ci) : null)
@@ -719,7 +753,7 @@ export default function Player({ embedded = null }) {
   }
   // the first item has no audio here: start from the first one that does
   const stepFrom = (pid) => {
-    const it = listsRef.current.find((l) => l.id === pid)?.items.find((x) => lib?.audio.has(x.surah))
+    const it = findList(pid)?.items.find((x) => lib?.audio.has(x.surah))
     return it ? playItem(pid, it.id) : false
   }
   const createList = (name, items) => { const l = newList(name, items); editLists((ls) => [...ls, l]); return l.id }
@@ -731,7 +765,12 @@ export default function Player({ embedded = null }) {
 
   // ---------- render ----------
   if (status === 'loading') {
-    return <div className="pl-shell pl-center"><div className="pl-spinner" aria-label="Loading" /></div>
+    return (
+      <div className="pl-shell pl-center">
+        <div className="pl-spinner" aria-label="Loading" />
+        {slow && <p className="pl-muted pl-small pl-slow">Opening your folders… If they’re on an external drive, it may be waking up.</p>}
+      </div>
+    )
   }
 
   if (status === 'setup' || status === 'reconnect') {
@@ -739,14 +778,37 @@ export default function Player({ embedded = null }) {
       <div className="pl-shell">
         <Header embedded={embedded} />
         <div className="pl-setup">
-          {status === 'reconnect' ? (
-            <>
-              <h2>Welcome back</h2>
-              <p className="pl-muted">Chrome needs one click to open your folders again.</p>
-              <button className="pl-btn pl-primary" onClick={reconnect}><I.Folder size={18} /> Reconnect folders</button>
-              <p className="pl-muted pl-small">Tip: choose “Allow on every visit” and this step goes away.</p>
-            </>
-          ) : (
+          {status === 'reconnect' && access ? (() => {
+            const far = access.unreachable.length > 0
+            const some = access.states.some((x) => x.state === 'granted')
+            const audioName = cfg?.audio?.kind === 'dir' ? cfg.audio.handle.name : null
+            return (
+              <>
+                <h2>{far ? 'Can’t reach your folders' : 'Welcome back'}</h2>
+                <p className="pl-muted">{far
+                  ? <>{access.unreachable.map((n) => `“${n}”`).join(' and ')} didn’t answer. If {access.unreachable.length > 1 ? 'they’re' : 'it’s'} on a drive that’s asleep or unplugged, connect it and try again. Your folders are still saved.</>
+                  : <>Chrome asks again before this page can read your saved folders. You don’t need to choose them again.</>}</p>
+                <ul className="pl-folders">
+                  {access.states.map((x) => (
+                    <li key={x.name} className={x.state}>
+                      <I.Folder size={17} />
+                      <span className="pl-grow">{x.name}{x.name === audioName ? <span className="pl-muted"> · audio</span> : null}</span>
+                      <span className="pl-small">{x.state === 'granted' ? 'Allowed' : x.state === 'unavailable' ? 'Not reachable' : x.state === 'denied' ? 'Blocked' : 'Needs your OK'}</span>
+                      {x.state === 'unavailable' && x.name !== audioName && <button className="pl-btn pl-small-btn" onClick={() => dropLayer(x.name)} title="Stop using this marker folder">Remove</button>}
+                    </li>
+                  ))}
+                </ul>
+                <div className="pl-setup-actions">
+                  <button className="pl-btn pl-primary" onClick={reconnect} disabled={asking}>
+                    <I.Folder size={18} /> {asking ? 'Waiting for Chrome…' : far ? 'Try again' : some && access.next ? `Allow “${access.next}” too` : 'Allow access'}
+                  </button>
+                  {canPickFolders && <button className="pl-btn" onClick={() => { setStatus('setup'); setError(null) }}>Choose a different folder</button>}
+                </div>
+                {access.states.some((x) => x.state === 'denied') && <p className="pl-warn">A folder is blocked for this site. Allow it again from the lock icon in the address bar → Site settings.</p>}
+                <p className="pl-muted pl-small">Tip: in Chrome’s prompt choose “Allow on every visit”, and you won’t be asked again.</p>
+              </>
+            )
+          })() : (
             <>
               <h2>Set up your library</h2>
               <p className="pl-muted">Your files stay on this computer. Nothing is uploaded.</p>
@@ -781,7 +843,7 @@ export default function Player({ embedded = null }) {
   const maxLen = Math.max(...chunks.map((c) => ((c.end ?? total) || 0) - c.start), 1)
   const layerName = lib?.layers[layer]?.name
   const multi = chunks.length > 1
-  const actList = active && lists.find((l) => l.id === active.pid)
+  const actList = active && findList(active.pid)
   const actPos = actList ? actList.items.findIndex((x) => x.id === active.iid) : -1
   const item = active && u0?.kind === 'item' ? u0 : null      // playlist mode: the bar shows the whole item
   const barStart = abOn ? ab.a : item ? item.start : chunk?.start ?? 0
@@ -803,8 +865,9 @@ export default function Player({ embedded = null }) {
             {[['surahs', 'Surahs'], ['lists', 'Playlists']].map(([k, t]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{t}</button>)}
           </div>
           {tab === 'lists' ? (
-            <PlaylistPanel lists={lists} openId={openList} setOpenId={setOpenList} active={active} playing={playing} lib={lib} durations={durations}
+            <PlaylistPanel lists={allLists} openId={openList} setOpenId={setOpenList} active={active} playing={playing} lib={lib} durations={durations}
               onCreate={(name) => createList(name)} onEdit={editList} onDelete={deleteList} onRemoveItem={removeItem}
+              onAdd={(it) => setAdding({ ...it, id: uid() })}
               onPlay={(pid, iid) => { if (playItem(pid, iid)) setDrawer(false); else if (!stepFrom(pid)) toast('None of its audio files are in your library', 'error') }} />
           ) : <>
           <div className="pl-searchbox">
@@ -1040,7 +1103,7 @@ export default function Player({ embedded = null }) {
 
       <Dialog open={dialog === 'stats'} onClose={() => setDialog(null)} title="Listening stats">
         <Suspense fallback={<div className="pl-spinner" aria-label="Loading" />}>
-          <StatsPanel flush={flushStats} onPlay={playPart} canPlay={(n) => !!lib?.audio.has(n)} onClear={() => { tracker.reset(); clearStats() }} />
+          <StatsPanel flush={flushStats} onPlay={playPart} canPlay={(n) => !!lib?.audio.has(n)} onClear={() => { tracker.reset(); clearStats(); setStatsVer((v) => v + 1) }} />
         </Suspense>
       </Dialog>
 

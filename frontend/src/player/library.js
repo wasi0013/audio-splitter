@@ -40,33 +40,18 @@ export const canPickFolders = typeof window !== 'undefined' && 'showDirectoryPic
 
 // ---- config: { audio: {kind:'dir', handle} | {kind:'url', base}, layers: [{name, kind, handle|base}] } ----
 export async function loadConfig() { return (await kvGet('config')) || null }
-export async function saveConfig(cfg) { await kvSet('config', cfg) }
+export async function saveConfig(cfg) {
+  await kvSet('config', cfg)
+  // ask Chrome not to clear this site's storage (where the folder handles live) when disk space runs low
+  if (cfg?.audio?.kind === 'dir') navigator.storage?.persist?.().catch(() => {})
+}
 
 export async function pickFolder(id) {
   return window.showDirectoryPicker({ id, mode: 'read' })
 }
 
-// A stored folder handle can stop answering (folder moved, drive unmounted, Chrome's file-access
-// backend stuck): its promises then never settle. Bound every call so the page can't hang on one.
-export class FolderTimeout extends Error {}
-const within = (p, ms, what) => Promise.race([
-  p,
-  new Promise((_, reject) => setTimeout(() => reject(new FolderTimeout(`${what} did not respond`)), ms)),
-])
-
-// 'granted' | 'prompt' | 'denied' | 'unavailable' for every folder handle in the config
-export async function permissionState(cfg, request = false) {
-  const handles = [cfg.audio, ...cfg.layers].filter((x) => x?.kind === 'dir').map((x) => x.handle)
-  let state = 'granted'
-  for (const h of handles) {
-    let s
-    try { s = await within(h.queryPermission({ mode: 'read' }), 3000, `Folder “${h.name}”`) } catch { return 'unavailable' }
-    // no timeout here: the prompt waits for the user
-    if (s !== 'granted' && request) s = await h.requestPermission({ mode: 'read' })
-    if (s !== 'granted') state = s
-  }
-  return state
-}
+export { FolderTimeout } from './folders.js'
+import { within } from './folders.js'
 
 async function listDir(handle, re) {
   const out = new Map()
